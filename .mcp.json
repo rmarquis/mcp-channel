@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "channel": {
+      "command": "bun",
+      "args": ["./channel.ts"],
+      "env": {
+        "CHANNEL_SESSION_NAME": "default",
+        "CHANNEL_BROKER_URL": "http://127.0.0.1:8900"
+      }
+    }
+  }
+}
