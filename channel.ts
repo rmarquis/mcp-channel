@@ -22,6 +22,12 @@ const SESSION_NAME = process.env.CHANNEL_SESSION_NAME ?? `session-${crypto.rando
 const SESSION_ID = crypto.randomUUID()
 const BROKER_URL = process.env.CHANNEL_BROKER_URL ?? 'http://127.0.0.1:8900'
 
+// --- Logging (stderr so it doesn't interfere with MCP stdio) ---------------
+
+function log(...args: unknown[]) {
+  console.error(`[channel:${SESSION_NAME}]`, ...args)
+}
+
 // --- Broker HTTP helpers ----------------------------------------------------
 
 async function brokerFetch(path: string, options?: RequestInit): Promise<any> {
@@ -267,48 +273,95 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 async function connectToBroker() {
   // Register this session
-  await brokerFetch('/register', {
+  log('registering with broker at', BROKER_URL)
+  const regResult = await brokerFetch('/register', {
     method: 'POST',
     body: JSON.stringify({ session_id: SESSION_ID, name: SESSION_NAME }),
   })
+  log('registered:', JSON.stringify(regResult))
 
   // Open SSE stream for incoming messages
   startSSEListener()
 }
 
-function startSSEListener() {
-  const eventSource = new EventSource(`${BROKER_URL}/events/${SESSION_ID}`)
+async function startSSEListener() {
+  const url = `${BROKER_URL}/events/${SESSION_ID}`
+  log('connecting SSE:', url)
 
-  eventSource.onmessage = async (event) => {
-    try {
-      const message = JSON.parse(event.data)
-      const meta: Record<string, string> = {
-        sender_name: message.from_name,
-        sender_id: message.from,
-        message_type: message.type,
-        message_id: message.id,
-      }
-      if (message.type === 'channel') {
-        meta.channel_name = message.to
-      }
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'text/event-stream' },
+    })
 
-      await mcp.notification({
-        method: 'notifications/claude/channel',
-        params: {
-          content: message.content,
-          meta,
-        },
-      })
-    } catch {
-      // ignore malformed messages
+    if (!res.ok || !res.body) {
+      log('SSE connection failed:', res.status, res.statusText)
+      setTimeout(startSSEListener, 3000)
+      return
     }
+
+    log('SSE connected')
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) {
+        log('SSE stream ended')
+        break
+      }
+
+      buffer += decoder.decode(value, { stream: true })
+
+      // Parse SSE frames: lines starting with "data: " followed by blank line
+      const frames = buffer.split('\n\n')
+      // Last element is incomplete — keep it in the buffer
+      buffer = frames.pop() ?? ''
+
+      for (const frame of frames) {
+        const lines = frame.split('\n')
+        let data = ''
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            data += (data ? '\n' : '') + line.slice(6)
+          }
+          // Ignore comments (lines starting with ':') — these are heartbeats
+        }
+        if (!data) continue
+
+        try {
+          const message = JSON.parse(data)
+          const meta: Record<string, string> = {
+            sender_name: message.from_name,
+            sender_id: message.from,
+            message_type: message.type,
+            message_id: message.id,
+          }
+          if (message.type === 'channel') {
+            meta.channel_name = message.to
+          }
+
+          log('received message from', message.from_name, ':', message.content.slice(0, 80))
+
+          await mcp.notification({
+            method: 'notifications/claude/channel',
+            params: {
+              content: message.content,
+              meta,
+            },
+          })
+        } catch {
+          // ignore malformed or non-JSON data (heartbeats, etc.)
+        }
+      }
+    }
+  } catch (err: any) {
+    log('SSE error:', err.message)
   }
 
-  eventSource.onerror = () => {
-    // Reconnect after a delay
-    eventSource.close()
-    setTimeout(startSSEListener, 3000)
-  }
+  // Reconnect after a delay
+  log('reconnecting SSE in 3s...')
+  setTimeout(startSSEListener, 3000)
 }
 
 // --- Lifecycle --------------------------------------------------------------

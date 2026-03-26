@@ -108,13 +108,23 @@ Bun.serve({
               ctrl.enqueue(encoder.encode(`data: ${data}\n\n`))
             } catch {
               // stream closed
+              clearInterval(heartbeat)
             }
           }
-          // Send a heartbeat so the client knows it's connected
+          // Send an initial ping so the client knows it's connected
           ctrl.enqueue(encoder.encode(`: connected\n\n`))
           session.emit = emit
+          // Periodic heartbeat to keep the connection alive
+          const heartbeat = setInterval(() => {
+            try {
+              ctrl.enqueue(encoder.encode(`: heartbeat\n\n`))
+            } catch {
+              clearInterval(heartbeat)
+            }
+          }, 15_000)
           req.signal.addEventListener('abort', () => {
             session.emit = null
+            clearInterval(heartbeat)
           })
         },
       })
